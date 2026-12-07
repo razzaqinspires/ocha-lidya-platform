@@ -1,3 +1,14 @@
+## v1.10.62 — WhatsApp socket watchdog and safe one-command updater
+
+- Add a bounded native-WebSocket watchdog with explicit connection-state, reconnect and owner-intervention gates.
+- Recover a missing socket only when no reconnect, startup or recovery is already in flight.
+- Require Baileys to emit connection.update(close) after sock.end(); if closure cannot be verified, fail closed and block duplicate socket creation.
+- Persist redacted WhatsApp runtime status atomically and add npm run runtime:status.
+- Add tests for healthy idle sockets, stuck connecting, application/transport mismatch, unknown transport, missing-socket gates, close-event confirmation and stale status.
+- Add npm run update with official-origin, clean-tree and fast-forward-only checks; reload exactly one matching PM2 process when available.
+- Review NADI boundary: NADI heartbeat is independent of WhatsApp transport. No unrelated AC kernel code or formulas changed.
+- Production VPS activation and live WhatsApp recovery remain unverified until staged and observed.
+
 ## v1.10.61 — Local Llama final fallback and affect mood profile
 
 - Add Ollama runtime preflight to `npm start`/`npm run dev`: detect the local runtime and invoke the official platform installer when enabled and missing; the model server is never started during startup.
