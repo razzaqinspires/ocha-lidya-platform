@@ -110,10 +110,10 @@ async function main() {
     process.stdout.write("[OCHA UPDATE] Menghentikan satu instance PM2 sebelum mengganti source...\n");
     assertCommand(run("pm2", ["stop", String(pm2App.pm_id)], "inherit"), "PM2 stop gagal");
     pm2WasStoppedByUpdater = true;
-  } else if (!pm2App) {
+  } else {
     const lock = await findActiveRuntimeLock();
     if (lock) {
-      throw new Error("Ocha masih berjalan langsung di luar PM2 (PID " + lock.pid + "). Tekan Ctrl+C pada terminal proses tersebut, lalu ulangi npm run update.");
+      throw new Error("Ocha masih berjalan di luar instance PM2 aktif (PID " + lock.pid + "). Tekan Ctrl+C pada terminal proses tersebut, lalu ulangi npm run update.");
     }
   }
 
