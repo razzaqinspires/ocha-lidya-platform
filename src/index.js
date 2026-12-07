@@ -260,9 +260,13 @@ function currentWhatsAppRuntimeSnapshot() {
   };
 }
 function persistWhatsAppRuntimeStatus(reason = 'heartbeat') {
-  const snapshot = currentWhatsAppRuntimeSnapshot();
+  // Snapshot inside the queue so writes are serialized in event order and a
+  // slow older write cannot overwrite a newer runtime state.
   whatsappStatusWriteQueue = whatsappStatusWriteQueue.catch(() => {})
-    .then(() => writeWhatsAppRuntimeStatus(snapshot))
+    .then(() => writeWhatsAppRuntimeStatus({
+      ...currentWhatsAppRuntimeSnapshot(),
+      lastStatusReason: String(reason).slice(0, 80)
+    }))
     .catch(error => logger.warn({ reason, code: error?.code || error?.name || 'UNKNOWN' }, 'WhatsApp runtime status could not be persisted'));
   return whatsappStatusWriteQueue;
 }
