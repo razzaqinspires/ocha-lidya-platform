@@ -12,9 +12,9 @@ export function evaluateWhatsAppSocketHealth({ socketPresent=false, connectionSt
   const ageMs=elapsedSince(stateSinceAt,now);
   const connection=String(connectionState||"disconnected").toLowerCase();
   if (connection==="open" && wsState.isOpen===true && wsState.isClosed!==true && wsState.isClosing!==true) return { state:"HEALTHY",action:"NONE",reason:null,ageMs:Number.isFinite(ageMs)?ageMs:null };
+  if (wsState.isClosed===true || wsState.isClosing===true) return ageMs>=closedGraceMs ? {state:"CLOSED_SOCKET_STILL_ATTACHED",action:"RECOVER",reason:"closed_socket_still_attached",ageMs} : {state:"CLOSING",action:"NONE",reason:null,ageMs:Number.isFinite(ageMs)?ageMs:null};
   if (wsState.isConnecting===true || connection==="connecting") return ageMs>=connectingTimeoutMs ? {state:"STUCK_CONNECTING",action:"RECOVER",reason:"connecting_timeout",ageMs} : {state:"CONNECTING",action:"NONE",reason:null,ageMs:Number.isFinite(ageMs)?ageMs:null};
   if (connection==="open" && wsState.isOpen!==true) return ageMs>=openMismatchTimeoutMs ? {state:"SOCKET_STATE_MISMATCH",action:"RECOVER",reason:"connection_open_transport_not_open",ageMs} : {state:"SUSPECT",action:"NONE",reason:"connection_open_transport_not_open",ageMs:Number.isFinite(ageMs)?ageMs:null};
-  if (wsState.isClosed===true || wsState.isClosing===true) return ageMs>=closedGraceMs ? {state:"CLOSED_SOCKET_STILL_ATTACHED",action:"RECOVER",reason:"closed_socket_still_attached",ageMs} : {state:"CLOSING",action:"NONE",reason:null,ageMs:Number.isFinite(ageMs)?ageMs:null};
   return {state:"TRANSITIONING",action:"NONE",reason:null,ageMs:Number.isFinite(ageMs)?ageMs:null};
 }
 export function shouldRecoverMissingWhatsAppSocket({socketPresent=false,reconnectPending=false,startInFlight=false,recoveryInFlight=false,interventionRequired=false,restarting=false,shuttingDown=false}={}) {
