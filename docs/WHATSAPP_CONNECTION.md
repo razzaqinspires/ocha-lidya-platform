@@ -74,3 +74,14 @@ A `connection.update` with `connection: 'close'` does **not** spawn another Node
 A second Ocha Lidya bot process (`node src/index.js`) is created only by the controlled source-restart path in `src/index.js`. `watchSourceFiles()` invokes it when a non-plugin JavaScript file under `src/` changes; plugin files are hot-reloaded in place. Auto Git Sync previously rebased `origin/main` automatically when the remote was ahead, which could replace a watched core JavaScript file and trigger that process restart without a manual edit. Auto Git Sync is now push-only: when the remote is ahead, it stops and asks for a manual `git pull --rebase` while the bot is stopped.
 
 The `connection.update` event remains attached with `sock.ev.on(...)`, which is supported by Baileys. The current Baileys event guide recommends `sock.ev.process(...)` for batching multiple event types in one tick, but it is not a requirement for handling `connection.update`; the dedicated listener is valid.
+
+
+## Runtime socket watchdog and live diagnosis (v1.10.62)
+
+The watchdog runs every 15 seconds and checks the application connection state against Baileys' native WebSocket. It does not infer failure from a quiet chat. A stuck connecting state is bounded at 75 seconds; an application state reported as open with a non-open transport is bounded at 20 seconds; a closed socket still attached to the active reference is bounded at five seconds.
+
+A missing socket triggers one reconnect only after 10 seconds and only when there is no reconnect timer, startup, recovery or owner-intervention gate. Before watchdog recovery ends a socket, it waits for Baileys to emit the actual connection.update close event. If the event is missing, Ocha records owner intervention and does not open a second socket.
+
+Run **npm run runtime:status** to inspect redacted live status. The status file is stored at data/runtime/whatsapp-runtime.json with restrictive permissions. It contains no credentials, JIDs or message bodies.
+
+Routine updates never delete auth files. Terminal disconnect codes 401/403/411/440/500 remain subject to the existing owner-review policy.
