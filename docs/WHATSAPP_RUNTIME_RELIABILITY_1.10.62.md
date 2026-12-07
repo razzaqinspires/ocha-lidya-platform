@@ -19,7 +19,7 @@ Run: npm run runtime:status
 The status reader verifies process identity and heartbeat freshness before accepting SOCKET_OPEN. An old JSON file is not proof of a live process.
 
 ## Safe update
-Run npm run update from a clean Git checkout on main. The updater verifies official remote identity, clean working tree and fast-forward ancestry. It never resets, force-pulls, rebases or modifies auth/session data. It reloads exactly one PM2 instance only when one active process is found for this project root. Source ZIP workspaces without .git metadata must first be reconciled with a Git checkout.
+Run `npm run update` from a clean Git checkout on `main`. The updater verifies official remote identity, clean working tree and fast-forward ancestry. It never resets, force-pulls, rebases or modifies auth/session data. For PM2, it stops and restarts the one process registered for this root. For foreground terminal use, stop the existing bot with Ctrl+C, then run `npm run update`; after validation the updater starts `npm start` in the same terminal. If a live runtime lock remains, it refuses. Source ZIP workspaces without `.git` metadata must first be reconciled with a Git checkout.
 
 ## Operational acceptance
 1. Confirm runtime:status reports SOCKET_OPEN after login.
