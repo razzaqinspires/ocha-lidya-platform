@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import makeWASocket, { DisconnectReason, useMultiFileAuthState, Browsers } from '@whiskeysockets/baileys';
@@ -39,6 +40,8 @@ import { initializeUserProfiles } from './ai/user-profiles.js';
 import { initializeProviderKeys } from './ai/providers.js';
 import { startModelCatalogScheduler, stopModelCatalogScheduler } from './ai/model-catalog.js';
 import { ensureModelCatalogWorkerStarted } from './ai/model-catalog-worker-manager.js';
+import { evaluateWhatsAppSocketHealth, shouldRecoverMissingWhatsAppSocket, waitForWhatsAppCloseEvent, summarizeEventLoopDelay, DEFAULT_WHATSAPP_WATCHDOG_INTERVAL_MS } from './core/whatsapp-runtime-policy.js';
+import { readProcessIdentity, writeWhatsAppRuntimeStatus } from './runtime/whatsapp-runtime-status.js';
 import {
   getReconnectDelay,
   isValidInternationalNumber,
@@ -80,6 +83,9 @@ if (!runtimeLock.acquired) {
   );
   process.exit(0);
 }
+
+const whatsappEventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
+whatsappEventLoopDelay.enable();
 
 await initializeDatabase();
 try {
@@ -181,7 +187,7 @@ try {
   );
 }
 const whatsappConfig = getConfig().whatsapp;
-const AUTH_DIR = whatsappConfig.sessionDir;
+const AUTH_DIR = path.resolve(whatsappConfig.sessionDir);
 const AUTH_MODE = whatsappConfig.authMode;
 const PAIRING_NUMBER = normalizePhoneNumber(whatsappConfig.pairingNumber || getConfig().bot.expectedNumber || '');
 if (AUTH_MODE === 'pairing' && !isValidInternationalNumber(PAIRING_NUMBER)) {
@@ -201,6 +207,22 @@ let restarting = false;
 let shutdownInProgress = false;
 let credsSaveQueue = Promise.resolve();
 let invalidSessionRecoveryUsed = false;
+let whatsappConnectionState = 'disconnected';
+let whatsappConnectionStateSinceAt = Date.now();
+let whatsappConnectedAt = 0;
+let whatsappInterventionRequired = null;
+let whatsappLastDisconnect = null;
+let whatsappLastInboundAt = null;
+let whatsappWatchdogTimer = null;
+let whatsappRuntimeHeartbeatTimer = null;
+let whatsappWatchdogInFlight = false;
+let whatsappSocketRecoveryInFlight = false;
+let whatsappAuthRecoveryInFlight = false;
+let whatsappStatusWriteQueue = Promise.resolve();
+let whatsappMissingSocketSinceAt = null;
+const WHATSAPP_MISSING_SOCKET_GRACE_MS = 10_000;
+const runtimeStartedAt = new Date().toISOString();
+const runtimeProcessIdentity = await readProcessIdentity(process.pid);
 const processedIncoming = new Map();
 
 // Rental expiry, 24-hour quota windows, invoice timeout and reminders are autonomous.
@@ -211,6 +233,97 @@ try {
   if (rentalApi.active) logger.info({ ...rentalApi }, 'Rental dashboard API initialized');
 } catch (error) {
   logger.warn({ err: error }, 'Rental dashboard API could not initialize; WhatsApp rental commands remain available');
+}
+
+
+function setWhatsAppInterventionRequired(reason, statusCode = null) {
+  whatsappInterventionRequired = { active: true, reason: String(reason || 'owner_intervention_required').slice(0, 160), statusCode: Number.isFinite(Number(statusCode)) ? Number(statusCode) : null, at: new Date().toISOString() };
+}
+function getWhatsAppTransportState(sock = activeSocket) {
+  if (!sock?.ws) return null;
+  const ws = sock.ws;
+  const readyState = typeof ws.readyState === 'number' && Number.isInteger(ws.readyState) ? ws.readyState : null;
+  return { isOpen: ws.isOpen === true || readyState === 1, isConnecting: ws.isConnecting === true || readyState === 0, isClosing: ws.isClosing === true || readyState === 2, isClosed: ws.isClosed === true || readyState === 3, readyState };
+}
+function currentWhatsAppRuntimeSnapshot() {
+  return {
+    schemaVersion: 1, pid: process.pid, processIdentity: runtimeProcessIdentity,
+    startedAt: runtimeStartedAt, updatedAt: new Date().toISOString(),
+    connectionState: whatsappConnectionState, connectionStateSinceAt: new Date(whatsappConnectionStateSinceAt).toISOString(),
+    connectedAt: whatsappConnectedAt ? new Date(whatsappConnectedAt).toISOString() : null,
+    socket: getWhatsAppTransportState(), socketGeneration,
+    reconnectPending: Boolean(reconnectTimer), reconnectAttempt, startInFlight,
+    recoveryInFlight: Boolean(whatsappAuthRecoveryInFlight || whatsappSocketRecoveryInFlight),
+    interventionRequired: whatsappInterventionRequired, lastDisconnect: whatsappLastDisconnect,
+    lastInboundAt: whatsappLastInboundAt, processUptimeSeconds: Math.floor(process.uptime()),
+    eventLoopDelayMs: summarizeEventLoopDelay(whatsappEventLoopDelay)
+  };
+}
+function persistWhatsAppRuntimeStatus(reason = 'heartbeat') {
+  const snapshot = currentWhatsAppRuntimeSnapshot();
+  whatsappStatusWriteQueue = whatsappStatusWriteQueue.catch(() => {})
+    .then(() => writeWhatsAppRuntimeStatus(snapshot))
+    .catch(error => logger.warn({ reason, code: error?.code || error?.name || 'UNKNOWN' }, 'WhatsApp runtime status could not be persisted'));
+  return whatsappStatusWriteQueue;
+}
+async function recoverUnhealthyWhatsAppSocket({ sock, health }) {
+  if (whatsappSocketRecoveryInFlight || restarting || shutdownInProgress || whatsappInterventionRequired?.active) return;
+  whatsappSocketRecoveryInFlight = true;
+  logger.error({ pid: process.pid, generation: socketGeneration, healthState: health.state, reason: health.reason, ageMs: health.ageMs, wsState: getWhatsAppTransportState(sock) }, 'WhatsApp watchdog detected an unhealthy native WebSocket; bounded recovery is starting');
+  try {
+    if (sock && activeSocket === sock) {
+      const closeEvent = waitForWhatsAppCloseEvent(sock.ev, { timeoutMs: 5_000 });
+      try { sock.end?.(new Error('Ocha WhatsApp watchdog recovery: ' + health.reason)); }
+      catch (error) { logger.warn({ errorName: error?.name || 'Error' }, 'Baileys socket.end threw during watchdog recovery'); }
+      const closeResult = await closeEvent;
+      if (!closeResult.closed && activeSocket === sock) {
+        setWhatsAppInterventionRequired('watchdog_' + closeResult.reason + '; inspect socket and restart process after review');
+        await persistWhatsAppRuntimeStatus('watchdog-close-event-missing');
+        logger.error({ generation: socketGeneration }, 'Watchdog could not verify socket closure; replacement is blocked to prevent duplicate sessions');
+      }
+    } else if (!activeSocket && !reconnectTimer && !startInFlight) scheduleReconnect(0);
+  } finally {
+    whatsappSocketRecoveryInFlight = false;
+    await persistWhatsAppRuntimeStatus('watchdog-recovery-finished');
+  }
+}
+async function runWhatsAppRuntimeWatchdog() {
+  if (whatsappWatchdogInFlight || shutdownInProgress || restarting) return;
+  whatsappWatchdogInFlight = true;
+  try {
+    const now = Date.now();
+    if (!activeSocket) {
+      if (whatsappInterventionRequired?.active || reconnectTimer || startInFlight || whatsappAuthRecoveryInFlight || whatsappSocketRecoveryInFlight) whatsappMissingSocketSinceAt = null;
+      else {
+        whatsappMissingSocketSinceAt ??= now;
+        if (now - whatsappMissingSocketSinceAt >= WHATSAPP_MISSING_SOCKET_GRACE_MS && shouldRecoverMissingWhatsAppSocket({
+          socketPresent: false, reconnectPending: Boolean(reconnectTimer), startInFlight,
+          recoveryInFlight: whatsappAuthRecoveryInFlight || whatsappSocketRecoveryInFlight,
+          interventionRequired: Boolean(whatsappInterventionRequired?.active), restarting, shuttingDown: shutdownInProgress
+        })) {
+          whatsappMissingSocketSinceAt = null;
+          logger.error({ pid: process.pid, graceMs: WHATSAPP_MISSING_SOCKET_GRACE_MS }, 'WhatsApp watchdog found no active socket or reconnect timer; scheduling one bounded start');
+          scheduleReconnect(0);
+        }
+      }
+      await persistWhatsAppRuntimeStatus('watchdog-no-socket');
+      return;
+    }
+    whatsappMissingSocketSinceAt = null;
+    const health = evaluateWhatsAppSocketHealth({ socketPresent: true, connectionState: whatsappConnectionState, stateSinceAt: whatsappConnectionStateSinceAt, wsState: getWhatsAppTransportState(activeSocket), now });
+    if (health.action === 'RECOVER') await recoverUnhealthyWhatsAppSocket({ sock: activeSocket, health });
+    else await persistWhatsAppRuntimeStatus('watchdog-' + health.state.toLowerCase());
+  } catch (error) { logger.warn({ errorName: error?.name || 'Error' }, 'WhatsApp runtime watchdog cycle failed'); }
+  finally { whatsappWatchdogInFlight = false; }
+}
+function startWhatsAppRuntimeMonitoring() {
+  clearInterval(whatsappRuntimeHeartbeatTimer);
+  clearInterval(whatsappWatchdogTimer);
+  void persistWhatsAppRuntimeStatus('runtime-started');
+  whatsappRuntimeHeartbeatTimer = setInterval(() => { void persistWhatsAppRuntimeStatus('runtime-heartbeat'); }, 10_000);
+  whatsappRuntimeHeartbeatTimer.unref?.();
+  whatsappWatchdogTimer = setInterval(() => { void runWhatsAppRuntimeWatchdog(); }, DEFAULT_WHATSAPP_WATCHDOG_INTERVAL_MS);
+  whatsappWatchdogTimer.unref?.();
 }
 
 function isDuplicateIncoming(key) {
@@ -432,6 +545,7 @@ function scheduleReconnect(code) {
   logger.warn({ code, attempt: reconnectAttempt, delayMs: delay }, 'Menjadwalkan koneksi ulang WhatsApp');
   reconnectTimer = setTimeout(() => {
     reconnectTimer = undefined;
+    void persistWhatsAppRuntimeStatus('reconnect-timer-fired');
     if (restarting || shutdownInProgress || activeSocket) return;
     start().catch(error => {
       logger.error({ err: error }, 'Koneksi ulang gagal');
@@ -439,6 +553,7 @@ function scheduleReconnect(code) {
     });
   }, delay);
   reconnectTimer.unref?.();
+  void persistWhatsAppRuntimeStatus('reconnect-scheduled');
 }
 
 async function start() {
@@ -476,6 +591,9 @@ async function start() {
       return;
     }
     activeSocket = sock;
+    whatsappConnectionState = 'connecting';
+    whatsappConnectionStateSinceAt = Date.now();
+    void persistWhatsAppRuntimeStatus('socket-created');
     const generation = ++socketGeneration;
     logger.info({ pid: process.pid, generation }, 'WhatsApp socket dibuat dalam proses yang sedang berjalan');
 
@@ -496,7 +614,13 @@ async function start() {
         return;
       }
       const { connection, lastDisconnect, qr } = update;
-      if (connection) setWhatsAppConnection(connection);
+      if (connection) {
+        if (whatsappConnectionState !== connection) whatsappConnectionStateSinceAt = Date.now();
+        whatsappConnectionState = connection;
+        if (connection === 'open') { whatsappConnectedAt = Date.now(); whatsappLastDisconnect = null; whatsappInterventionRequired = null; }
+        setWhatsAppConnection(connection);
+        void persistWhatsAppRuntimeStatus('connection-' + connection);
+      }
 
       if (qr && AUTH_MODE === 'qr') {
         logger.info('Scan QR WhatsApp Ocha Lidya melalui Perangkat tertaut:');
@@ -582,9 +706,13 @@ async function start() {
       }
 
       if (connection === 'close') {
-        activeSocket = undefined;
-        if (restarting || shutdownInProgress) return;
         const code = lastDisconnect?.error?.output?.statusCode;
+        whatsappConnectionState = 'closed';
+        whatsappConnectionStateSinceAt = Date.now();
+        whatsappLastDisconnect = { statusCode: Number.isFinite(Number(code)) ? Number(code) : null, at: new Date().toISOString(), generation };
+        activeSocket = undefined;
+        void persistWhatsAppRuntimeStatus('connection-closed');
+        if (restarting || shutdownInProgress) return;
         logger.warn(
           { pid: process.pid, generation, code, error: lastDisconnect?.error?.message },
           'Koneksi WhatsApp terputus',
@@ -601,9 +729,11 @@ async function start() {
           })
         ) {
           invalidSessionRecoveryUsed = true;
+          whatsappAuthRecoveryInFlight = true;
+          void persistWhatsAppRuntimeStatus('invalid-session-recovery-started');
           void quarantineInvalidSessionAndReconnect().catch(error => {
             logger.error({ err: error, authDir: AUTH_DIR }, 'Pemulihan sesi gagal; sesi lama tetap dipertahankan');
-          });
+          }).finally(() => { whatsappAuthRecoveryInFlight = false; void persistWhatsAppRuntimeStatus('invalid-session-recovery-finished'); });
           return;
         }
 
@@ -620,6 +750,8 @@ async function start() {
             Number(code) === Number(DisconnectReason.connectionReplaced ?? 440)
               ? 'Sesi WhatsApp digantikan koneksi lain (440). Reconnect otomatis dihentikan agar dua instance tidak saling merebut sesi; periksa proses bot lain.'
               : 'Sesi WhatsApp ditolak atau memerlukan tindakan pengguna. Reconnect otomatis dihentikan untuk mencegah loop login.';
+          setWhatsAppInterventionRequired('whatsapp_disconnect_requires_owner_review:' + (Number(code) || 'unknown'), code);
+          void persistWhatsAppRuntimeStatus('terminal-disconnect-intervention-required');
           logger.error({ code, authDir: AUTH_DIR, registered: registeredSession }, message);
           return;
         }
@@ -630,6 +762,7 @@ async function start() {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify') return;
+      if (Array.isArray(messages) && messages.length > 0) { whatsappLastInboundAt = new Date().toISOString(); void persistWhatsAppRuntimeStatus('inbound-message'); }
       for (const raw of messages) {
         if (!raw.message || raw.key.remoteJid === 'status@broadcast' || isDuplicateIncoming(raw.key)) continue;
         try {
@@ -705,12 +838,13 @@ async function start() {
     });
   } catch (error) {
     if (activeSocket === sock) activeSocket = undefined;
-    try {
-      sock?.end?.(error);
-    } catch {}
+    if (!activeSocket && whatsappConnectionState !== 'closed') { whatsappConnectionState = 'disconnected'; whatsappConnectionStateSinceAt = Date.now(); }
+    void persistWhatsAppRuntimeStatus('socket-start-failed');
+    try { sock?.end?.(error); } catch {}
     throw error;
   } finally {
     startInFlight = false;
+    void persistWhatsAppRuntimeStatus('socket-start-finished');
   }
 }
 
@@ -718,6 +852,9 @@ async function shutdownRuntime(signal, exitCode = 0) {
   if (shutdownInProgress) return;
   shutdownInProgress = true;
   logger.warn({ signal }, 'Shutting down Ocha runtime and temporary Code Lab sessions');
+  clearInterval(whatsappWatchdogTimer);
+  clearInterval(whatsappRuntimeHeartbeatTimer);
+  await persistWhatsAppRuntimeStatus('runtime-stopping');
   clearTimeout(reconnectTimer);
   reconnectTimer = undefined;
   clearTimeout(restartTimer);
@@ -765,6 +902,10 @@ async function shutdownRuntime(signal, exitCode = 0) {
   } catch (error) {
     logger.error({ message: error.message }, 'Runtime instance lock release failed');
   }
+  whatsappEventLoopDelay.disable();
+  whatsappConnectionState = 'closed';
+  whatsappConnectionStateSinceAt = Date.now();
+  await persistWhatsAppRuntimeStatus('runtime-stopped');
   process.exit(exitCode);
 }
 
@@ -783,6 +924,7 @@ process.on('uncaughtException', error => {
   void shutdownRuntime('uncaughtException', 1);
 });
 
+startWhatsAppRuntimeMonitoring();
 start().catch(error => {
   logger.fatal({ err: error }, 'Startup failed');
   process.exitCode = 1;
