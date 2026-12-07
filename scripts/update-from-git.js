@@ -79,7 +79,7 @@ async function main() {
   }
 
   const remote = assertCommand(run("git", ["remote", "get-url", "origin"]), "Tidak dapat membaca origin");
-  if (!/github\\.com[:/]razzaqinspires\\/ocha-lidya-whatsapp-bot(?:\\.git)?$/i.test(remote.stdout.trim())) {
+  if (!/github\.com[:/]razzaqinspires\/ocha-lidya-whatsapp-bot(?:\.git)?$/i.test(remote.stdout.trim())) {
     throw new Error("Remote origin bukan repository resmi Ocha Lidya.");
   }
 
