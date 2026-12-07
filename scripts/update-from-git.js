@@ -6,7 +6,7 @@ import { readProcessIdentity } from "../src/runtime/whatsapp-runtime-status.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const LOCK_FILE = path.join(ROOT, "data", "runtime", "ocha-main.lock");
-const ACTIVE_PM2_STATES = new Set(["online", "launching"]);
+const INACTIVE_PM2_STATES = new Set(["stopped", "errored", "deleted"]);
 
 function run(command, args, stdio = "pipe") {
   const result = spawnSync(command, args, {
@@ -102,7 +102,7 @@ async function main() {
   }
 
   const pm2App = projectApps[0] || null;
-  const pm2WasActive = Boolean(pm2App && ACTIVE_PM2_STATES.has(pm2App.pm2_env?.status));
+  const pm2WasActive = Boolean(pm2App && !INACTIVE_PM2_STATES.has(String(pm2App.pm2_env?.status || "").toLowerCase()));
   let pm2WasStoppedByUpdater = false;
   let sourceAdvanced = false;
 
@@ -120,15 +120,31 @@ async function main() {
   try {
     assertCommand(run("git", ["merge", "--ff-only", "origin/main"], "inherit"), "Fast-forward merge gagal");
     sourceAdvanced = true;
+
+    const changedPaths = assertCommand(
+      run("git", ["diff", "--name-only", before, after]),
+      "Tidak dapat memeriksa file hasil update"
+    ).stdout.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    const dependencyFiles = new Set(["package.json", "package-lock.json", "npm-shrinkwrap.json"]);
+    if (changedPaths.some(file => dependencyFiles.has(file))) {
+      process.stdout.write("[OCHA UPDATE] Manifest dependency berubah; sinkronisasi dependency dimulai...\n");
+      assertCommand(
+        run("npm", ["install", "--no-package-lock", "--no-audit", "--no-fund"], "inherit"),
+        "npm dependency installation gagal"
+      );
+    }
+
     assertCommand(run("npm", ["run", "check"], "inherit"), "npm run check gagal setelah update");
     process.stdout.write("[OCHA UPDATE] Source diperbarui ke " + after.slice(0, 12) + " dan pemeriksaan source lulus.\n");
 
-    if (pm2App) {
+    if (pm2WasActive) {
       assertCommand(run("pm2", ["restart", String(pm2App.pm_id), "--update-env"], "inherit"), "PM2 restart gagal");
       pm2WasStoppedByUpdater = false;
       process.stdout.write("[OCHA UPDATE] Instance PM2 yang sama berhasil dijalankan kembali.\n");
+    } else if (pm2App) {
+      process.stdout.write("[OCHA UPDATE] Entri PM2 sebelumnya tidak aktif; tetap dibiarkan berhenti sesuai status operator.\n");
     } else {
-      process.stdout.write("[OCHA UPDATE] Tidak ditemukan proses PM2 untuk root ini; Ocha akan dijalankan pada terminal ini.\n");
+      process.stdout.write("[OCHA UPDATE] Tidak ditemukan supervisor PM2; Ocha akan dijalankan pada terminal ini.\n");
       assertCommand(run("npm", ["start"], "inherit"), "npm start gagal setelah update");
     }
     process.stdout.write("[OCHA UPDATE] Auth state dan direktori sessions tidak disentuh.\n");
