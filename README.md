@@ -2,6 +2,10 @@
 
 > Project structure: see [`docs/architecture/PROJECT_STRUCTURE.md`](docs/architecture/PROJECT_STRUCTURE.md). Release history index: [`docs/releases/CHANGELOG.md`](docs/releases/CHANGELOG.md); detailed history: [`docs/CHANGE_LOG.md`](docs/CHANGE_LOG.md). Local-only project intelligence and operator release metadata are stored under `.private/` and `.release/`; these directories are excluded from public Git publication.
 
+## Public Rental Web Store
+
+A public rental web store is provided under `web-store/` with a read-only catalog endpoint at `api/store/plans.js`. It is intentionally deployed separately from the Baileys bot process. Package CTAs continue to the existing private WhatsApp `.sewa` checkout; the website does not expose bot runtime JSONL, payment evidence or activation operations. See [`docs/WEB_STORE_INTEGRATION.md`](docs/WEB_STORE_INTEGRATION.md).
+
 ## Repository map and verified snapshot status
 
 The current local operator source snapshot is **v1.10.60**, based on the supplied v1.10.59 workspace. The independent Artificial Consciousness Component remains **v2.1.1**; its Python runtime source is unchanged and only its paired compatibility metadata is advanced to Ocha v1.10.60. Neither extracted workspace contains `.git` metadata, so no new commit SHA or remote push is claimed. The previously observed public Ocha `main` version is historical context only; the local package is not a Git checkout and must be reconciled through a reviewed Git diff and authenticated clone before any upstream push.
