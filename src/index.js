@@ -237,7 +237,7 @@ try {
 
 
 function setWhatsAppInterventionRequired(reason, statusCode = null) {
-  whatsappInterventionRequired = { active: true, reason: String(reason || 'owner_intervention_required').slice(0, 160), statusCode: Number.isFinite(Number(statusCode)) ? Number(statusCode) : null, at: new Date().toISOString() };
+  whatsappInterventionRequired = { active: true, reason: String(reason || 'owner_intervention_required').slice(0, 160), statusCode: statusCode == null ? null : (Number.isFinite(Number(statusCode)) ? Number(statusCode) : null), at: new Date().toISOString() };
 }
 function getWhatsAppTransportState(sock = activeSocket) {
   if (!sock?.ws) return null;
@@ -667,12 +667,13 @@ async function start() {
               return;
             }
             pairingRequested = false;
-            logger.error({ err: error }, 'Gagal meminta kode pairing WhatsApp');
-            activeSocket = undefined;
+            logger.error({ err: error, generation }, 'Gagal meminta kode pairing WhatsApp; menunggu event close sebelum membuat socket pengganti');
             try {
               sock.end?.(error);
-            } catch {}
-            scheduleReconnect(0);
+            } catch (endError) {
+              logger.warn({ errorName: endError?.name || 'Error', generation }, 'Baileys socket.end gagal setelah permintaan pairing ditolak');
+            }
+            // connection.update(close) owns detachment and reconnect; keep the old socket reference until then.
           });
       }
 
