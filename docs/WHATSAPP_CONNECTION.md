@@ -85,3 +85,10 @@ A missing socket triggers one reconnect only after 10 seconds and only when ther
 Run **npm run runtime:status** to inspect redacted live status. The status file is stored at data/runtime/whatsapp-runtime.json with restrictive permissions. It contains no credentials, JIDs or message bodies.
 
 Routine updates never delete auth files. Terminal disconnect codes 401/403/411/440/500 remain subject to the existing owner-review policy.
+
+
+### Safe update command behavior
+
+`npm run update` now stops the one PM2 instance matching this project root before a fast-forward update, validates the source, then restarts that same PM2 process. It does not reload a live process while the source watcher is active.
+
+For a foreground terminal process, first stop Ocha with Ctrl+C, then run `npm run update`; after successful checks, run `npm start`. If a non-PM2 Ocha runtime lock is still active, the updater refuses rather than changing files under a running process.
