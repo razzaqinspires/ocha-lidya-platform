@@ -21,8 +21,9 @@ try{
  if(before===after)process.stdout.write("[OCHA UPDATE] Sudah terbaru: "+after.slice(0,12)+"\n");
  else{if(run("git",["merge","--ff-only","origin/main"],"inherit").status!==0)fail("Fast-forward update gagal.");process.stdout.write("[OCHA UPDATE] Source diperbarui ke "+after.slice(0,12)+"\n");}
  if(run("npm",["run","check"],"inherit").status!==0)fail("Source ter-update tetapi npm run check gagal. Jangan restart sebelum diperbaiki.");
- const pm=run("pm2",["jlist"]);let apps=[];if(pm.status===0)try{apps=JSON.parse(pm.stdout);}catch{}
- const found=apps.filter(x=>{const e=x.pm2_env||{};return path.resolve(e.pm_cwd||"")===ROOT&&["online","launching"].includes(e.status);});
+ let pm={status:127,stdout:""};try{pm=run("pm2",["jlist"]);}catch{}
+ let apps=[];if(pm.status===0)try{apps=JSON.parse(pm.stdout);}catch{}
+ const found=apps.filter(x=>{const e=x.pm2_env||{};return typeof e.pm_cwd==="string"&&e.pm_cwd.trim()!==""&&path.resolve(e.pm_cwd)===ROOT&&["online","launching"].includes(e.status);});
  if(found.length===1){if(run("pm2",["reload",String(found[0].pm_id),"--update-env"],"inherit").status!==0)fail("PM2 reload gagal; periksa supervisor.");process.stdout.write("[OCHA UPDATE] Satu proses PM2 pada root ini diminta reload.\n");}
  else if(found.length>1)fail("Lebih dari satu proses PM2 ditemukan untuk root Ocha. Reload dibatalkan agar sesi tidak ganda.");
  else process.stdout.write("[OCHA UPDATE] Tidak ada proses PM2 aktif untuk root ini. Restart melalui supervisor yang digunakan; jangan jalankan instance kedua.\n");
