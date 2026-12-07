@@ -711,10 +711,27 @@ async function start() {
       }
 
       if (connection === 'close') {
-        const code = lastDisconnect?.error?.output?.statusCode;
+        const disconnectError = lastDisconnect?.error;
+        const code = disconnectError?.output?.statusCode;
+        const payload = disconnectError?.output?.payload && typeof disconnectError.output.payload === 'object'
+          ? disconnectError.output.payload : {};
+        const data = disconnectError?.data && typeof disconnectError.data === 'object'
+          ? disconnectError.data
+          : payload.data && typeof payload.data === 'object' ? payload.data : {};
+        const safeDiagnostic = value => value == null || value === ''
+          ? null : String(value).replace(/[\\r\\n\\t]/g, ' ').slice(0, 80);
         whatsappConnectionState = 'closed';
         whatsappConnectionStateSinceAt = Date.now();
-        whatsappLastDisconnect = { statusCode: Number.isFinite(Number(code)) ? Number(code) : null, at: new Date().toISOString(), generation };
+        whatsappLastDisconnect = {
+          at: new Date().toISOString(),
+          statusCode: code == null ? null : (Number.isFinite(Number(code)) ? Number(code) : null),
+          generation,
+          disconnectReason: safeDiagnostic(data.reason ?? payload.error),
+          location: safeDiagnostic(data.location),
+          errorName: safeDiagnostic(disconnectError?.name),
+          payloadMessage: safeDiagnostic(payload.message),
+          message: String(disconnectError?.message || 'connection_closed').replace(/[\\r\\n]+/g, ' ').slice(0, 180)
+        };
         activeSocket = undefined;
         void persistWhatsAppRuntimeStatus('connection-closed');
         if (restarting || shutdownInProgress) return;
