@@ -6,6 +6,7 @@ import { readProcessIdentity } from "../src/runtime/whatsapp-runtime-status.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const LOCK_FILE = path.join(ROOT, "data", "runtime", "ocha-main.lock");
+const ACTIVE_PM2_STATES = new Set(["online", "launching"]);
 
 function run(command, args, stdio = "pipe") {
   const result = spawnSync(command, args, {
@@ -30,7 +31,6 @@ async function findActiveRuntimeLock() {
     if (error?.code === "ENOENT") return null;
     throw new Error("Runtime lock tidak dapat dibaca. Periksa data/runtime/ocha-main.lock sebelum update.");
   }
-
   if (path.resolve(String(record.root || "")) !== ROOT) {
     throw new Error("Runtime lock menunjuk root proyek lain. Hentikan dan audit proses sebelum update.");
   }
@@ -57,13 +57,12 @@ function getPm2Apps() {
   }
 }
 
-function matchingPm2Apps(apps) {
+function matchingProjectPm2Apps(apps) {
   if (!Array.isArray(apps)) return [];
   return apps.filter(item => {
     const env = item.pm2_env || {};
     return typeof env.pm_cwd === "string" && env.pm_cwd.trim() !== ""
-      && path.resolve(env.pm_cwd) === ROOT
-      && ["online", "launching"].includes(env.status);
+      && path.resolve(env.pm_cwd) === ROOT;
   });
 }
 
@@ -72,17 +71,14 @@ async function main() {
   if (path.resolve(top.stdout.trim()) !== ROOT) {
     throw new Error("Direktori ini bukan Git checkout Ocha. ZIP operator tanpa .git tidak akan ditimpa.");
   }
-
   const branch = assertCommand(run("git", ["branch", "--show-current"]), "Tidak dapat membaca branch");
   if (branch.stdout.trim() !== "main") {
     throw new Error("Update hanya diizinkan dari branch main; branch saat ini: " + (branch.stdout.trim() || "(detached)"));
   }
-
   const remote = assertCommand(run("git", ["remote", "get-url", "origin"]), "Tidak dapat membaca origin");
   if (!/github\.com[:/]razzaqinspires\/ocha-lidya-whatsapp-bot(?:\.git)?$/i.test(remote.stdout.trim())) {
     throw new Error("Remote origin bukan repository resmi Ocha Lidya.");
   }
-
   const dirty = assertCommand(run("git", ["status", "--porcelain", "--untracked-files=normal"]), "Tidak dapat memeriksa working tree");
   if (dirty.stdout.trim()) {
     throw new Error("Working tree memiliki perubahan lokal. Commit/stash dahulu; updater tidak akan menimpa source lokal.");
@@ -99,50 +95,53 @@ async function main() {
     return;
   }
 
-  const apps = getPm2Apps();
-  const matches = matchingPm2Apps(apps);
-  if (matches.length > 1) {
-    throw new Error("Lebih dari satu proses PM2 aktif ditemukan untuk root Ocha. Update dibatalkan agar sesi tidak ganda.");
+  const pm2Apps = getPm2Apps();
+  const projectApps = matchingProjectPm2Apps(pm2Apps);
+  if (projectApps.length > 1) {
+    throw new Error("Lebih dari satu proses PM2 terdaftar untuk root Ocha. Update dibatalkan agar sesi tidak ganda.");
   }
 
-  let stoppedPm2Id = null;
+  const pm2App = projectApps[0] || null;
+  const pm2WasActive = Boolean(pm2App && ACTIVE_PM2_STATES.has(pm2App.pm2_env?.status));
+  let pm2WasStoppedByUpdater = false;
   let sourceAdvanced = false;
-  if (matches.length === 1) {
-    stoppedPm2Id = matches[0].pm_id;
+
+  if (pm2WasActive) {
     process.stdout.write("[OCHA UPDATE] Menghentikan satu instance PM2 sebelum mengganti source...\n");
-    assertCommand(run("pm2", ["stop", String(stoppedPm2Id)], "inherit"), "PM2 stop gagal");
-  } else {
+    assertCommand(run("pm2", ["stop", String(pm2App.pm_id)], "inherit"), "PM2 stop gagal");
+    pm2WasStoppedByUpdater = true;
+  } else if (!pm2App) {
     const lock = await findActiveRuntimeLock();
     if (lock) {
-      throw new Error("Ocha masih berjalan langsung di luar PM2 (PID " + lock.pid + "). Tekan Ctrl+C atau hentikan supervisor sebelum menjalankan npm run update.");
+      throw new Error("Ocha masih berjalan langsung di luar PM2 (PID " + lock.pid + "). Tekan Ctrl+C pada terminal proses tersebut, lalu ulangi npm run update.");
     }
   }
 
   try {
     assertCommand(run("git", ["merge", "--ff-only", "origin/main"], "inherit"), "Fast-forward merge gagal");
     sourceAdvanced = true;
-
     assertCommand(run("npm", ["run", "check"], "inherit"), "npm run check gagal setelah update");
     process.stdout.write("[OCHA UPDATE] Source diperbarui ke " + after.slice(0, 12) + " dan pemeriksaan source lulus.\n");
 
-    if (stoppedPm2Id !== null) {
-      assertCommand(run("pm2", ["restart", String(stoppedPm2Id), "--update-env"], "inherit"), "PM2 restart gagal");
-      stoppedPm2Id = null;
-      process.stdout.write("[OCHA UPDATE] Instance PM2 yang sama berhasil diminta restart.\n");
+    if (pm2App) {
+      assertCommand(run("pm2", ["restart", String(pm2App.pm_id), "--update-env"], "inherit"), "PM2 restart gagal");
+      pm2WasStoppedByUpdater = false;
+      process.stdout.write("[OCHA UPDATE] Instance PM2 yang sama berhasil dijalankan kembali.\n");
     } else {
-      process.stdout.write("[OCHA UPDATE] Tidak ada proses PM2 aktif. Jalankan npm start melalui terminal/supervisor setelah update.\n");
+      process.stdout.write("[OCHA UPDATE] Tidak ditemukan proses PM2 untuk root ini; Ocha akan dijalankan pada terminal ini.\n");
+      assertCommand(run("npm", ["start"], "inherit"), "npm start gagal setelah update");
     }
     process.stdout.write("[OCHA UPDATE] Auth state dan direktori sessions tidak disentuh.\n");
   } catch (error) {
-    if (stoppedPm2Id !== null && !sourceAdvanced) {
+    if (pm2WasStoppedByUpdater && !sourceAdvanced) {
       try {
-        run("pm2", ["restart", String(stoppedPm2Id), "--update-env"], "inherit");
+        run("pm2", ["restart", String(pm2App.pm_id), "--update-env"], "inherit");
         process.stderr.write("[OCHA UPDATE] Source belum berubah; instance PM2 lama dinyalakan kembali.\n");
       } catch (restartError) {
         process.stderr.write("[OCHA UPDATE] Gagal menyalakan kembali instance PM2 lama: " + String(restartError?.message || restartError) + "\n");
       }
-    } else if (stoppedPm2Id !== null && sourceAdvanced) {
-      process.stderr.write("[OCHA UPDATE] Source sudah berubah tetapi validasi/restart gagal. Instance tetap dihentikan untuk mencegah menjalankan source yang belum tervalidasi. Periksa log dan jalankan PM2 restart secara manual setelah perbaikan.\n");
+    } else if (pm2WasStoppedByUpdater && sourceAdvanced) {
+      process.stderr.write("[OCHA UPDATE] Source sudah berubah tetapi validasi/restart gagal. Instance tetap dihentikan agar source yang belum tervalidasi tidak dijalankan.\n");
     }
     throw error;
   }
