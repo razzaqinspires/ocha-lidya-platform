@@ -970,6 +970,6 @@ The model server remains dormant during startup. AC mood values are derived oper
 
 The Baileys socket is monitored independently from the rental scheduler and NADI sidecar. A scheduler tick does not mean WhatsApp is online. The bounded watchdog checks native WebSocket readiness, reconnect state and owner-intervention state; a quiet inbox is not treated as a dead connection.
 
-Use **npm run runtime:status** to inspect the live, redacted socket projection. Use **npm run update** from a clean Git checkout on main to fast-forward safely from the official repository. The updater refuses dirty trees, unrelated remotes, other branches, non-fast-forward updates and duplicate PM2 processes. Auth state is never modified by monitoring or updating.
+Use **npm run runtime:status** to inspect the live, redacted socket projection. Use **npm run update** from a clean Git checkout on `main` to fast-forward safely from the official repository. Stop a foreground bot with Ctrl+C first; after validation the updater starts it again in that terminal. For PM2 it restarts the same registered process. Dirty trees, unrelated remotes, other branches, non-fast-forward updates and multiple PM2 entries are rejected. Auth state is never modified.
 
 See [WhatsApp Runtime Reliability](docs/WHATSAPP_RUNTIME_RELIABILITY_1.10.62.md) and [WhatsApp Connection](docs/WHATSAPP_CONNECTION.md).
